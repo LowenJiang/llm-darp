@@ -92,9 +92,11 @@ def get_masks(
         #print(u_id)
         # Get metadata for this specific user in this specific environment
         user_meta = env.pending_requests['trip_metadata'][env_i][u_id]
-        #
+
         # Get predicted flexibility for this environment
+        
         flex_idx = target_flexibilities[env_i].item()
+
         flex_col = flexibility_columns[flex_idx]
         #print(flex_col)
         # Build mask for all 16 actions for this environment
@@ -111,18 +113,20 @@ def get_masks(
             pickup_shift_min = abs(pickup_shift)
             dropoff_shift_min = abs(dropoff_shift)
             key = base_key + (int(pickup_shift_min), int(dropoff_shift_min))
-            #print(key)
+            # the dict has keys of a tuple; the lookup returns an 
+            # [actual-response, [hypo-response-if-given-personalities]]
+            
             user_decisions_per_type = decisions.get(key)[1]
-            #print(user_decisions_per_type)
             
             if user_decisions_per_type is None:
                 print("Not found decision error")
+                # Presumbaly, it is always found 
             decision = user_decisions_per_type[flex_idx]
             action_mask.append(1.0 if decision else 0.0)
 
         #print(action_mask)
         masks[env_i] = torch.tensor(action_mask, device=device, dtype=torch.float32)
-        #print(masks)
+
     masks[:, 12] = 1.0
     return masks  # [batch_size, 16]
 
@@ -179,19 +183,20 @@ def train(
         travel_time_matrix=tt_matrix,
         gcn_hidden=128,
         gcn_out=32,
-        time_embed_dim=16,
-        time_vocab_size=22, #! 1500-> 20 , matching the 20 time slots for state space
+        time_embed_dim=8,
+        time_vocab_size=125, # 7-17；10 h -> 10 min interval - 60 #! 1500-> 20 , matching the 20 time slots for state space
         transformer_embed_dim=128,
         action_dim=16,
         hidden_dim=512,
-        policy_lr=1e-4,
+        policy_lr=5e-5,
         value_lr=3e-4,
-        gamma=0.99,
+        gamma=1,
         gae_lambda=0.95,
         device=device,
-        entropy_coef=1e-4,
-        clip_epsilon=0.1
+        entropy_coef=0,
+        clip_epsilon=0.2
     )
+
 
     if resume_path:
         print(f"Loading checkpoint {resume_path}...")
@@ -209,7 +214,7 @@ def train(
     ).to(device)
     embedding_model.eval()
 
-    online_data = deque(maxlen=300000) # 500*30*20 = 300000
+    online_data = deque(maxlen=3000000) # 500*30*20 = 300000 
 
     
     # Initialize TensorBoard
@@ -217,7 +222,7 @@ def train(
     writer.add_text("run/config", f"num_envs={num_envs}, episodes={num_episodes}, device={device}")
 
     total_steps = 0
-    embedding_update_epoch = 20
+    embedding_update_epoch = 5 #! Disabled embedding update for now
 
     print("Starting training loop...")
 
@@ -233,10 +238,11 @@ def train(
 
         rl_reward = []
         acceptance = []
-        epsilon = 0 #initial_epsilon - (initial_epsilon - final_epsilon) * (epoch - 1) / max(num_epochs - 1, 1)
+        action_epsilon = 0 #initial_epsilon - (initial_epsilon - final_epsilon) * (epoch - 1) / max(num_epochs - 1, 1)
+        
         if epoch <= embedding_update_epoch:
             epsilon = 0
-            action_epsilon = 1 - epoch/embedding_update_epoch # mask has no weights
+            action_epsilon = 1 # mask has no weights
         else:
             action_epsilon = 0.0
 
@@ -252,7 +258,36 @@ def train(
                     dist = torch.distributions.Categorical(probs=pred_proba)
                     target_flexs = dist.sample() 
 
-                    #target_flexs = predicted_flexs
+                    # Overwrite with Real flexes
+                    """
+                    TODO: Let us try to override the target flexes prediction and use real known flexibility as an ablation
+                     in traveler_trip_type_res_7.csv, query column traveler_id = user_id and column[flexibility] being the 
+                     actual flexibility type of the user (in flexibility_personalities but not numeric)
+                     To make minimal change, query the real personality, and return to the numeric index kept in accordance with existing code 
+                     output target_flex so it overwrites
+                    """
+                    
+                    # Overwrite with Real flexes
+                    # Build a mapping from flexibility string to index
+                    flex_to_idx = {f: i for i, f in enumerate(FLEXIBILITY_PERSONALITIES)}
+                    
+                    # Query real flexibility from the traveler decisions CSV
+                    real_flexs = torch.zeros(num_envs, dtype=torch.long, device=device)
+                    for b in range(num_envs):
+                        uid = int(user_ids_np[b])
+                        rows = traveler_decisions.loc[traveler_decisions['traveler_id'] == uid, 'flexibility']
+                        if len(rows) > 0:
+                            flex_str = str(rows.iloc[0]).strip()
+                            real_flexs[b] = flex_to_idx.get(flex_str, 0)
+                            #print(f"{flex_str=}")
+                        else:
+
+                            print("Real Flex Not found")
+
+
+                    #target_flexs = real_flexs
+
+                
 
                     #random_flexs = torch.randint(0, 4, (num_envs,), device=device)
 
@@ -266,17 +301,20 @@ def train(
                 #! This line need to check
 
                 masks = get_masks(env, user_ids_np, target_flexs, decisions=traveler_decisions, device='cpu') # [batch_size, 16(actions)]
+
                 # returning (num_cus, num_env)
 
                 #current_state = prepare_agent_observation(obs)
                 #action_np = agent.select_action_batch(current_state, masks=masks, epsilon=action_epsilon) #action_epsilon: applied on the logits
                 #print(obs)
 
+                
                 if action_epsilon > 0:
                     action = agent.select_action_batch(obs, masks=None, epsilon=action_epsilon)
                 else:
                     action = agent.select_action_batch(obs, masks=masks, epsilon=action_epsilon)
-
+                
+                #action = agent.select_action_batch(obs, masks=masks)
                 # print mask
                 #action_tensor = torch.tensor(action_np, device=device, dtype=torch.long)
                 #next_obs, env_reward, term, trunc, info = env.step(action_tensor) #! Here the reward is taken as step diff, telescopable
@@ -339,15 +377,21 @@ def train(
         # --- End of Epoch: Updates ---
         # Write: acceptance rate, improvement rate, average baseline cost, average perturbed cost
         final_cost = np.array(rl_reward).sum(axis=0)
+
+
+        avg_route = final_cost.sum()/num_envs
         imp_all = (final_cost + baseline_cost)/baseline_cost 
         imp = np.mean((final_cost + baseline_cost)/baseline_cost )
         acc = np.mean(np.array(acceptance).sum(axis=0)/num_customers)
         print(f"{imp=}")
         print(f"{acc=}")
+        print(f"{avg_route=}")
+        writer.add_scalar("stats/avg_route", avg_route, epoch)
         writer.add_scalar("stats/improvement", imp*100, epoch)
         writer.add_scalar("stats/acceptance", acc*100, epoch)
         writer.add_scalar("stats/largest_imp", np.max(imp_all)*100, epoch)
         writer.add_scalar("stats/smallest_imp", np.min(imp_all)*100, epoch)
+
         #print(f"{final_cost=}")
 
         stats = agent.update(
@@ -361,10 +405,12 @@ def train(
             writer.add_scalar("loss/policy", stats.get("policy_loss", 0.0), epoch)
             writer.add_scalar("loss/value", stats.get("value_loss", 0.0), epoch)
             writer.add_scalar("loss/entropy", stats.get("entropy", 0.0), epoch)
+            writer.add_scalar("stats/kl_divergence", stats.get("kl_divergence", 0.0), epoch)
+            writer.add_scalar("stats/clipped_frac", stats.get("clipped_frac", 0.0), epoch)
 
 
         # this part is embedding update logic
-        if len(online_data) > 0 and epoch % 10 == 0:
+        if len(online_data) > 0 and epoch % embedding_update_epoch == 0:
 
             print(f"\n[Embedding] Updating model with {len(online_data)} samples...")
             df_online = pd.DataFrame(list(online_data))

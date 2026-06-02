@@ -160,18 +160,13 @@ class DVRPEnv:
         df = pd.read_csv(traveler_decisions_path)
 
         # Build accept/reject lookup: (id, purpose, dep, arr, |p_shift|, |d_shift|) → {flex → bool}
-        flex_cols = [
-            "flexible for both early pickup and late dropoff",
-            "flexible for early pickup, but inflexible for late dropoff",
-            "flexible for late dropoff, but inflexible for early pickup",
-            "inflexible for any schedule changes",
-        ]
+        flex_cols = FLEX_ORDER_FOR_MASKS
         self.decision_lookup = {}
         for _, row in df.iterrows():
             key = (int(row["traveler_id"]), row["trip_purpose"].strip(),
                    row["departure_location"].strip(), row["arrival_location"].strip(),
                    int(row["pickup_shift_min"]), int(row["dropoff_shift_min"]))
-            self.decision_lookup[key] = [row[row["flexibility"]]=="accept", 
+            self.decision_lookup[key] = [row[row["flexibility"]].strip()=="accept", 
                                          [row[flex_type]=="accept" for flex_type in flex_cols]]
                                          
                 #col: str(row[col]).strip().lower() == "accept" for col in flex_cols #! def wrong
@@ -251,11 +246,20 @@ class DVRPEnv:
         perturbed = new_request.clone()
         
         tw = perturbed["time_windows"].clone()
-
+        
         tw[:, 0, :] += final_p.view(-1, 1) #? Is this dimension correct? Isnt the second dim the node? 
         tw[:, 1, :] += final_d.view(-1, 1)
         perturbed["time_windows"] = tw.clamp(min=0)
+        """
+        tw_shifted = tw.clone()
+        tw_shifted[:, 0, :] += final_p.view(-1, 1)
+        tw_shifted[:, 1, :] += final_d.view(-1, 1)
 
+        # Union: expand the window to cover both original and shifted
+        tw[:, :, 0] = torch.min(tw[:, :, 0], tw_shifted[:, :, 0])  # earlier start
+        tw[:, :, 1] = torch.max(tw[:, :, 1], tw_shifted[:, :, 1])  # later end
+        perturbed["time_windows"] = tw.clamp(min=0)
+        """
         # --- Update route state ---
         current_perturbed = _concat_nodes(self.current_requests, perturbed)
         #current_baseline = _concat_nodes(self.current_requests, new_request)
@@ -309,13 +313,13 @@ class DVRPEnv:
             if user_meta is None or "flexibility" not in user_meta:
                 print("user meta not found")
 
-            key = (uid, user_meta.get("trip_purpose", "").strip(),
-                   user_meta.get("departure_location", "").strip(),
-                   user_meta.get("arrival_location", "").strip(),
+            key = (uid, user_meta.get("trip_purpose").strip(),
+                   user_meta.get("departure_location").strip(),
+                   user_meta.get("arrival_location").strip(),
                    abs(int(pickup_shifts[b].item())),
                    abs(int(dropoff_shifts[b].item())))
             
-            #print(key)
+
             decision = self.decision_lookup.get(key)[0] #! Here directly query is ok
 
             if decision is None:
@@ -325,6 +329,7 @@ class DVRPEnv:
             #! decision is a set
             accepted[b] = decision 
 
+            #accepted = torch.ones(self.batch_size, dtype=torch.bool, device=self.device)
         return accepted
 
     # ------------------------------------------------------------------
@@ -465,8 +470,6 @@ def test_env():
     baseline_cost = np.array(baseline._evaluate_costs(baseline.pending_requests))
     print(f"{baseline_cost=}")
     stats = agent.update(num_value_epochs=5, num_policy_epochs=3, batch_size=10)
-    print(stats)
-    print(final_cost)
     print(f"rl:{torch.stack(rl).sum()}")
 
     print(f"acceptance rate: {np.array(acc).sum(axis=0)/num_customers}")

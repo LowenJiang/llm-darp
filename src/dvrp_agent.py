@@ -1,15 +1,12 @@
 """
-Proximal Policy Optimization (PPO) Agent
+Proximal Policy Optimization (PPO) Agent — v2
 
-Implements PPO for the DVRP environment using PyTorch.
-
-Changes from previous version:
-  - Removed dead `mod` tensor addition in forward()
-  - forward() now returns LOGITS (not probs) — masking and Categorical use logits directly
-  - evaluate() accepts optional masks for consistent log-prob computation
-  - select_action_batch() stores masks in buffer; removed dist_unmasked overwrite
-  - Optimizers are created once in __init__, not recreated every update()
-  - Value training calls value_network directly, not full forward()
+Key architectural change:
+  - Fixed 30-slot state representation (one per known user)
+  - Slots 0..i: realized (and perturbed) trip embeddings from GCN + time embed
+  - Slot i: realized but not yet perturbed (original TW)
+  - Slots i+1..29: learnable user prototype embeddings (30 x D parameters)
+  - Policy/Value heads receive concat(global_state, query_token_i)
 """
 
 from __future__ import annotations
@@ -56,30 +53,39 @@ class TripRequestEmbeddingModel(nn.Module):
     def __init__(
         self,
         travel_time_matrix,
+        num_users=30,
         gcn_hidden=32,
         gcn_out=32,
         time_embed_dim=16,
         time_vocab_size=20,
         num_heads=4,
         num_layers=3,
-        transformer_embed_dim=80
+        transformer_embed_dim=80,
     ):
         super().__init__()
 
         num_nodes = travel_time_matrix.shape[0]
+        self.num_users = num_users
         self.time_vocab_size = time_vocab_size
-        
+        self.transformer_embed_dim = transformer_embed_dim
+
         self.register_buffer("node_features", torch.eye(num_nodes))
 
         self.gcn = GCN(
             in_dim=num_nodes,
             hidden_dim=gcn_hidden,
             out_dim=gcn_out,
-            travel_time_matrix=travel_time_matrix
+            travel_time_matrix=travel_time_matrix,
         )
 
-        self.pickup_embed  = nn.Embedding(time_vocab_size, time_embed_dim) 
+        self.pickup_embed  = nn.Embedding(time_vocab_size, time_embed_dim)
         self.dropoff_embed = nn.Embedding(time_vocab_size, time_embed_dim)
+
+        trip_raw_dim = gcn_out * 2 + time_embed_dim * 4
+        self.project = nn.Linear(trip_raw_dim, transformer_embed_dim)
+
+        # Learnable prototype for each user (pending / not yet realized)
+        self.user_prototypes = nn.Embedding(num_users, transformer_embed_dim)
 
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=transformer_embed_dim,
@@ -89,29 +95,26 @@ class TripRequestEmbeddingModel(nn.Module):
         )
         self.transformer = nn.TransformerEncoder(encoder_layer, num_layers)
 
-        total_dim = gcn_out * 2 + time_embed_dim * 4
-        self.project = nn.Linear(total_dim, transformer_embed_dim)
-
-    def forward(self, states):
+    # ------------------------------------------------------------------
+    def _embed_trips(self, trip_data):
         """
-        states: (B, C, 6)
+        trip_data: (B, K, 6) — realized trip features
+        Returns:   (B, K, transformer_embed_dim)
         """
-        B, C, _ = states.shape
-
         node_emb = self.gcn(self.node_features)  # (N, gcn_out)
 
-        origin_idx      = states[..., 0].long()
-        pickup_tw_early = (states[..., 1].long() - 7*60) // 30
-        pickup_tw_late  = (states[..., 2].long() - 7*60) // 30
-        dest_idx        = states[..., 3].long()
-        drop_tw_early   = (states[..., 4].long() - 7*60) // 30
-        drop_tw_late    = (states[..., 5].long() - 7*60) // 30
+        origin_idx      = trip_data[..., 0].long()
+        pickup_tw_early = (trip_data[..., 1].long() - 7 * 60) // 5
+        pickup_tw_late  = (trip_data[..., 2].long() - 7 * 60) // 5
+        dest_idx        = trip_data[..., 3].long()
+        drop_tw_early   = (trip_data[..., 4].long() - 7 * 60) // 5
+        drop_tw_late    = (trip_data[..., 5].long() - 7 * 60) // 5
 
         max_idx = self.time_vocab_size - 1
-        pickup_tw_early = torch.clamp(pickup_tw_early, 0, max_idx) 
-        pickup_tw_late  = torch.clamp(pickup_tw_late, 0, max_idx)
-        drop_tw_early   = torch.clamp(drop_tw_early, 0, max_idx)
-        drop_tw_late    = torch.clamp(drop_tw_late, 0, max_idx)
+        pickup_tw_early = torch.clamp(pickup_tw_early, 0, max_idx)
+        pickup_tw_late  = torch.clamp(pickup_tw_late,  0, max_idx)
+        drop_tw_early   = torch.clamp(drop_tw_early,   0, max_idx)
+        drop_tw_late    = torch.clamp(drop_tw_late,     0, max_idx)
 
         origin_emb = node_emb[origin_idx]
         dest_emb   = node_emb[dest_idx]
@@ -121,44 +124,100 @@ class TripRequestEmbeddingModel(nn.Module):
         dropoff_emb_early = self.dropoff_embed(drop_tw_early)
         dropoff_emb_late  = self.dropoff_embed(drop_tw_late)
 
-        trip_emb = torch.cat(
-            [origin_emb, dest_emb, pickup_emb_early, pickup_emb_late,
-             dropoff_emb_early, dropoff_emb_late], dim=-1
+        raw = torch.cat(
+            [origin_emb, dest_emb,
+             pickup_emb_early, pickup_emb_late,
+             dropoff_emb_early, dropoff_emb_late],
+            dim=-1,
         )
+        return self.project(raw)  # (B, K, D)
 
-        padding_mask = (states.abs().sum(dim=-1) == 0)
-        trip_emb = trip_emb.masked_fill(padding_mask.unsqueeze(-1), 0.0)
-        trip_emb = self.project(trip_emb)
+    # ------------------------------------------------------------------
+    def forward(self, states):
+        """
+        states:              (B, num_users, 6)
+            - slots 0 .. i   : realized trip data (already perturbed for 0..i-1,
+                                original TW for slot i)
+            - slots i+1 .. 29: zero-padded (will be replaced by prototypes)
 
-        out = self.transformer(trip_emb, src_key_padding_mask=padding_mask)
-        return out
+        current_request_idx: (B,) int — which user slot is being perturbed now
+        """
+        B = states.shape[0]
+        device = states.device
+        D = self.transformer_embed_dim
 
+        is_realized = (states.abs().sum(dim=-1) != 0)  # (B, 30)
+        current_request_idx = is_realized.sum(dim=1) - 1  # (B,)
+        # --- Embed ALL slots as if they were real trips -----------------
+        trip_emb = self._embed_trips(states)  # (B, 30, D)
+
+        # --- Build prototype embeddings for pending users ---------------
+        user_ids = torch.arange(self.num_users, device=device)          # (30,)
+        proto_emb = self.user_prototypes(user_ids).unsqueeze(0).expand(B, -1, -1)  # (B, 30, D)
+
+        # --- Build mask: which slots are realized? ----------------------
+        slot_indices = torch.arange(self.num_users, device=device).unsqueeze(0).expand(B, -1)  # (B, 30)
+        idx_expanded = current_request_idx.unsqueeze(1)  # (B, 1)
+
+        is_realized = slot_indices <= idx_expanded   # (B, 30) — True for 0..i
+        is_current  = slot_indices == idx_expanded   # (B, 30) — True only for i
+        is_pending  = slot_indices > idx_expanded    # (B, 30) — True for i+1..29
+
+        # --- Compose token embeddings -----------------------------------
+        # Realized slots: use trip embedding; pending slots: use prototype
+        is_pending_f = is_pending.unsqueeze(-1).float()  # (B, 30, 1)
+        #tokens = trip_emb * (1.0 - is_pending_f) + proto_emb * is_pending_f  # (B, 30, D)
+        tokens = trip_emb 
+
+        # --- Transformer (no padding mask — all 30 slots populated) -----
+        out = self.transformer(tokens)  # (B, 30, D)
+
+        # --- Extract global state + query token -------------------------
+        global_state = out.mean(dim=1)  # (B, D)
+
+        # Gather the i-th token for each batch element
+        idx_gather = current_request_idx.unsqueeze(1).unsqueeze(2).expand(-1, 1, D)  # (B, 1, D)
+        query_token = out.gather(1, idx_gather).squeeze(1)  # (B, D)
+
+        return global_state, query_token  # each (B, D)
+
+
+# ==============================================================================
+#   POLICY / VALUE HEADS
+# ==============================================================================
 
 class PolicyNetwork(nn.Module):
     def __init__(
         self,
         travel_time_matrix,
+        num_users: int = 30,
         gcn_hidden: int = 32,
         gcn_out: int = 32,
         time_embed_dim: int = 16,
-        time_vocab_size=20,
+        time_vocab_size: int = 20,
         transformer_embed_dim: int = 64,
         action_dim: int = 16,
         hidden_dim: int = 512,
         num_heads: int = 8,
-        num_layers: int = 3
+        num_layers: int = 3,
     ):
-        super(PolicyNetwork, self).__init__()
-        
+        super().__init__()
+
         self.backbone = TripRequestEmbeddingModel(
-            travel_time_matrix, gcn_hidden=gcn_hidden, gcn_out=gcn_out,
-            time_embed_dim=time_embed_dim, time_vocab_size=time_vocab_size,
+            travel_time_matrix,
+            num_users=num_users,
+            gcn_hidden=gcn_hidden,
+            gcn_out=gcn_out,
+            time_embed_dim=time_embed_dim,
+            time_vocab_size=time_vocab_size,
             transformer_embed_dim=transformer_embed_dim,
-            num_heads=num_heads, num_layers=num_layers
+            num_heads=num_heads,
+            num_layers=num_layers,
         )
 
+        # Input is concat(global_state, query_token) = 2 * D
         self.network = nn.Sequential(
-            nn.Linear(transformer_embed_dim, hidden_dim),
+            nn.Linear(transformer_embed_dim * 2, hidden_dim),
             nn.Tanh(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.Tanh(),
@@ -168,35 +227,41 @@ class PolicyNetwork(nn.Module):
         )
 
     def forward(self, states):
-        state_vector = self.backbone(states)       # (B, C, D) 
-        state_vector = state_vector.mean(dim=1)    # (B, D)
-        return self.network(state_vector)           # (B, action_dim) — RAW LOGITS
+        global_state, query_token = self.backbone(states)
+        combined = torch.cat([global_state, query_token], dim=-1)  # (B, 2D)
+        return self.network(combined)  # (B, action_dim) — RAW LOGITS
 
 
 class ValueNetwork(nn.Module):
     def __init__(
         self,
         travel_time_matrix,
+        num_users: int = 30,
         gcn_hidden: int = 32,
         gcn_out: int = 32,
         time_embed_dim: int = 16,
-        time_vocab_size=500,
+        time_vocab_size: int = 500,
         transformer_embed_dim: int = 64,
         hidden_dim: int = 512,
         num_heads: int = 8,
-        num_layers: int = 3
+        num_layers: int = 3,
     ):
-        super(ValueNetwork, self).__init__()
-        
+        super().__init__()
+
         self.backbone = TripRequestEmbeddingModel(
-            travel_time_matrix, gcn_hidden=gcn_hidden, gcn_out=gcn_out,
-            time_embed_dim=time_embed_dim, time_vocab_size=time_vocab_size,
+            travel_time_matrix,
+            num_users=num_users,
+            gcn_hidden=gcn_hidden,
+            gcn_out=gcn_out,
+            time_embed_dim=time_embed_dim,
+            time_vocab_size=time_vocab_size,
             transformer_embed_dim=transformer_embed_dim,
-            num_heads=num_heads, num_layers=num_layers
+            num_heads=num_heads,
+            num_layers=num_layers,
         )
 
         self.network = nn.Sequential(
-            nn.Linear(transformer_embed_dim, hidden_dim),
+            nn.Linear(transformer_embed_dim * 2, hidden_dim),
             nn.Tanh(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.Tanh(),
@@ -206,10 +271,10 @@ class ValueNetwork(nn.Module):
         )
 
     def forward(self, states):
-        state_vector = self.backbone(states)
-        state_vector = state_vector.mean(dim=1)
-        return self.network(state_vector)
-
+        global_state, query_token = self.backbone(states)
+        combined = torch.cat([global_state, query_token], dim=-1)
+        return self.network(combined)
+    
 
 class ActorCritic(nn.Module):
     def __init__(
@@ -535,8 +600,8 @@ class PPOAgent:
         else:
             advantages, returns = self._compute_gae(
                 rewards, current_values, dones)
-
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        #! Can I mask out this line?
+        #advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
         returns    = returns.detach()
         advantages = advantages.detach()
 
@@ -546,6 +611,8 @@ class PPOAgent:
         total_policy_loss = 0.0
         total_entropy     = 0.0
         num_policy_updates = 0
+        total_kl = 0.0
+        total_clip_frac = 0
 
         for _ in range(num_policy_epochs):
             idx = np.random.permutation(num_samples)
@@ -559,6 +626,14 @@ class PPOAgent:
                     states[bi], actions[bi], masks=batch_masks)
 
                 ratio = torch.exp(log_probs_new - old_log_probs[bi])
+
+                with torch.no_grad():
+                    approx_kl = ((ratio - 1) - (log_probs_new - old_log_probs[bi])).mean().item()
+                    clip_frac = ((ratio - 1.0).abs() > self.clip_epsilon).float().mean().item()
+
+                total_kl += approx_kl
+                total_clip_frac += clip_frac
+
                 surr1 = ratio * advantages[bi]
                 surr2 = torch.clamp(
                     ratio, 1 - self.clip_epsilon, 1 + self.clip_epsilon
@@ -612,6 +687,8 @@ class PPOAgent:
             "policy_loss": total_policy_loss / max(num_policy_updates, 1),
             "value_loss":  total_value_loss / max(num_value_updates, 1),
             "entropy":     total_entropy / max(num_policy_updates, 1),
+            "kl_divergence": total_kl / max(num_policy_updates, 1), 
+            "clipped_frac": total_clip_frac / num_policy_updates 
         }
 
     # ------------------------------------------------------------------

@@ -132,9 +132,7 @@ class TripRequestEmbeddingModel(nn.Module):
 
         # (2) pickup time window embedding
         pickup_emb_early = self.pickup_embed(pickup_tw_early) # (B,C,time_emb)
-
         pickup_emb_late = self.pickup_embed(pickup_tw_late)  # (B,C,time_emb)
-
         # (3) dropoff TW embedding
         dropoff_emb_early = self.dropoff_embed(drop_tw_early) # (B,C,time_emb)
         dropoff_emb_late = self.dropoff_embed(drop_tw_late)  # (B,C,time_emb)
@@ -167,7 +165,7 @@ class PolicyNetwork(nn.Module):
     Policy network (Actor) for PPO.
 
     Input: State (state_rows, 2) flattened to state_dim-dimensional vector
-           For SF dataset with 31 locations: (31, 2) -> 1212-dimensional #! THIS IS INCORRECT. Lets read the implementation
+           For SF dataset with 31 locations: (31, 2) -> 1212-dimensional #! THIS SHOULD BE CHANGED TO Ac
     Output: Action probabilities over discrete actions
     """
 
